@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-conf
+  namespace: monitoring
+data:
+  otel-collector-config.yaml: |
+
+    receivers:
+      # 👉 TRACES receiver
+      otlp:
+        protocols:
+          grpc: {}     # Apps send traces via gRPC
+          http: {}     # Or via HTTP
+
+      # 👉 LOGS receiver
+      filelog:
+        include: [ /var/log/pods/*/*/*.log ]   # Tail all pod logs from Kubernetes
+        start_at: beginning                    # Read logs from the beginning
+        operators:                             # Try to parse log lines
+          - type: json_parser
+            parse_from: attributes.message
+            timestamp:                         # Extract timestamps from JSON logs if present
+              parse_from: attributes.time
+              layout: '%Y-%m-%dT%H:%M:%S%z'
+          - type: severity_parser              # Extract severity level (INFO, WARN, ERROR)
+            parse_from: attributes.level
+
+    processors:
+      # Common processors for both traces & logs
+      memory_limiter:                          # Prevent collector from running out of memory
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+
+      k8sattributes:                           # Enrich both traces & logs with Kubernetes metadata
+        extract:
+          metadata:
+            - k8s.pod.name
+            - k8s.pod.uid
+            - k8s.namespace.name
+            - k8s.node.name
+            - k8s.deployment.name
+            - k8s.statefulset.name
+            - k8s.daemonset.name
+        filter:
+          node_from_env_var: K8S_NODE_NAME
+
+      batch:                                   # Group data before sending for efficiency
+        send_batch_size: 8192
+        timeout: 5s
+
+    exporters:
+      # 👉 TRACES exporter
+      otlp:
+        endpoint: tempo.monitoring.svc.cluster.local:4317  # Send traces to Tempo
+        tls:
+          insecure: true
+
+      # 👉 LOGS exporter
+      loki:
+        endpoint: http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/push  # Send logs to Loki
+
+      # Debug exporter (useful to check if collector is working)
+      logging:
+        loglevel: warn
+
+    service:
+      pipelines:
+        # 👉 TRACES pipeline
+        traces:
+          receivers: [otlp]                                # Receive traces from apps
+          processors: [memory_limiter, k8sattributes, batch] # Enrich + batch traces
+          exporters: [otlp, logging]                       # Send traces to Tempo (and log out for debug)
+
+        # 👉 LOGS pipeline
+        logs:
+          receivers: [filelog]                             # Collect logs from pods
+          processors: [k8sattributes, batch]               # Add k8s metadata + batch
+          exporters: [loki, logging]                       # Send logs to Loki (and log out for debug)
